@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""
+SaudiCareers Job Aggregator
+نظام تجميع الوظائف اليومي
+
+Usage:
+    python daily_jobs_report.py --mock
+    python daily_jobs_report.py --config spec-kit/api/sources.yaml
+    python daily_jobs_report.py --debug
+"""
+
+import sys
+import os
+import argparse
+import logging
+import json
+import yaml
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+# إضافة src إلى المسار
+sys.path.insert(0, str(Path(__file__).parent))
+
+from src.collectors.telegram import TelegramCollector
+from src.core.parser import JobParser
+from src.db.store import JobStore
+from src.report.generator import ReportGenerator
+
+KSA_TZ = timezone(timedelta(hours=3))
+
+# ==========================================
+# إعدادات التسجيل
+# ==========================================
+def setup_logging(debug: bool = False):
+    """تكوين نظام التسجيل"""
+    level = logging.DEBUG if debug else logging.INFO
+    logging.basicConfig(
+        level=level,
+        format='[%(asctime)s] %(levelname)-8s %(message)s',
+        handlers=[
+            logging.StreamHandler(),
+            logging.FileHandler('jobs_audit.log', encoding='utf-8')
+        ]
+    )
+    return logging.getLogger(__name__)
+
+logger = setup_logging()
+
+# ==========================================
+# بيانات وهمية للاختبار
+# ==========================================
+MOCK_JOBS = [
+    {
+        "text": "مطلوب مهندس برمجيات سيينور في الرياض. خبرة 5+ سنوات. React + Node.js. براتب 8000-10000 ريال. @TechCorp",
+        "link": "https://t.me/s/saudi_jobs/123",
+        "source": "saudi_jobs",
+        "source_weight": 0.95,
+        "posted_date": datetime.now(KSA_TZ).date().isoformat()
+    },
+    {
+        "text": "فرصة عمل: مطور ويب جافا في جدة، دوام كامل، راتب منافس. شركة كبرى. تواصل: @WebDev",
+        "link": "https://t.me/s/wzifati_sa/456",
+        "source": "wzifati_sa",
+        "source_weight": 0.90,
+        "posted_date": datetime.now(KSA_TZ).date().isoformat()
+    },
+    {
+        "text": "وظيفة شاغرة: مدير تسويق رقمي في الدمام. براتب 6000 ريال. عن بعد متاح. #وظائف #الدمام",
+        "link": "https://t.me/s/jobksa/789",
+        "source": "jobksa",
+        "source_weight": 0.85,
+        "posted_date": datetime.now(KSA_TZ).date().isoformat()
+    },
+    {
+        "text": "مطلوب محلل بيانات (Data Analyst) - الرياض - SQL + Python - براتب من 5500 ريال",
+        "link": "https://t.me/s/saudi_jobs/124",
+        "source": "saudi_jobs",
+        "source_weight": 0.95,
+        "posted_date": datetime.now(KSA_TZ).date().isoformat()
+    },
+    {
+        "text": "وظائف شاغرة: موظف دعم عملاء (Customer Support) - عن بعد - راتب 3500 ريال",
+        "link": "https://t.me/s/wzifati_sa/457",
+        "source": "wzifati_sa",
+        "source_weight": 0.90,
+        "posted_date": datetime.now(KSA_TZ).date().isoformat()
+    },
+]
+
+# ==========================================
+# الدوال الأساسية
+# ==========================================
+def load_config(config_path: str) -> dict:
+    """تحميل إعدادات المصادر"""
+    try:
+        with open(config_path, 'r', encoding='utf-8') as f:
+            return yaml.safe_load(f)
+    except Exception as e:
+        logger.error(f"❌ خطأ في تحميل الإعدادات: {e}")
+        return {}
+
+def score_job(job: dict) -> float:
+    """حساب درجة جودة الوظيفة (0-100)"""
+    text = job['text'].lower()
+    score = 0.0
+
+    # العامل 1: موثوقية المصدر (20%)
+    score += job.get('source_weight', 0.8) * 20
+
+    # العامل 2: الحداثة (20%)
+    score += 20
+
+    # العامل 3: اكتمال البيانات (30%)
+    completeness = 0
+    if any(kw in text for kw in ["مطلوب", "وظيفة", "فرصة عمل"]):
+        completeness += 10
+    if any(kw in text for kw in ["براتب", "الراتب", "أجر"]):
+        completeness += 10
+    if any(loc in text for loc in ["الرياض", "جدة", "الدمام", "المدينة"]):
+        completeness += 10
+    score += completeness
+
+    # العامل 4: كثافة الكلمات المفتاحية (20%)
+    keyword_count = len([kw for kw in ["مطلوب", "وظيفة", "فرصة عمل"] if kw in text])
+    score += min(keyword_count * 5, 20)
+
+    # العامل 5: جودة الكتابة (10%)
+    if 30 <= len(job['text']) <= 500:
+        score += 10
+
+    return round(min(max(score, 0), 100), 2)
+
+def process_jobs(raw_jobs: list) -> list:
+    """معالجة الوظائف الخام"""
+    logger.info(f"⚙️ معالجة {len(raw_jobs)} وظيفة...")
+
+    processed = []
+    for raw_job in raw_jobs:
+        # استخراج الحقول
+        parsed = JobParser.parse(raw_job['text'], raw_job['source'])
+
+        # حساب UID الفريد
+        uid = JobParser.hash_uid(
+            parsed['title'],
+            parsed['company'],
+            raw_job['posted_date']
+        )
+
+        # حساب درجة الجودة
+        quality_score = score_job(raw_job)
+
+        # الصلاحية (7 أيام)
+        now = datetime.now(KSA_TZ)
+        expires = now + timedelta(days=7)
+
+        job = {
+            'uid': uid,
+            'title': parsed['title'],
+            'company': parsed['company'],
+            'location': parsed['location'],
+            'salary_range': parsed['salary_range'],
+            'job_type': parsed['job_type'],
+            'tags': parsed['tags'],
+            'source': raw_job['source'],
+            'source_weight': raw_job['source_weight'],
+            'link': raw_job['link'],
+            'text_content': raw_job['text'],
+            'quality_score': quality_score,
+            'posted_date': raw_job['posted_date'],
+            'scraped_at': now.isoformat(),
+            'expires_at': expires.isoformat()
+        }
+
+        processed.append(job)
+
+    # الترتيب حسب الجودة
+    processed.sort(key=lambda x: x['quality_score'], reverse=True)
+    logger.info(f"✅ تمت معالجة {len(processed)} وظيفة")
+    return processed
+
+def main():
+    """الدالة الرئيسية"""
+    parser = argparse.ArgumentParser(description="جامع الوظائف اليومي")
+    parser.add_argument('--mock', action='store_true', help='استخدام بيانات وهمية')
+    parser.add_argument('--config', default='spec-kit/api/sources.yaml', help='ملف الإعدادات')
+    parser.add_argument('--debug', action='store_true', help='تفعيل وضع التصحيح')
+    parser.add_argument('--output', default='output/', help='مسار الناتج')
+
+    args = parser.parse_args()
+
+    logger.setLevel(logging.DEBUG if args.debug else logging.INFO)
+    logger.info("=" * 60)
+    logger.info("🚀 جامع الوظائف - تشغيل يومي")
+    logger.info(f"⏰ {datetime.now(KSA_TZ).isoformat()}")
+    logger.info("=" * 60)
+
+    # 1. جمع الوظائف
+    logger.info("📲 جاري جمع الوظائف...")
+    if args.mock:
+        logger.info("📋 استخدام بيانات وهمية")
+        raw_jobs = MOCK_JOBS
+    else:
+        config = load_config(args.config)
+        sources = config.get('sources', {}).get('telegram', {}).get('channels', [])
+
+        if not sources:
+            logger.warning("⚠️ لا توجد مصادر في الإعدادات")
+            return False
+
+        collector = TelegramCollector()
+        raw_jobs = collector.collect(sources)
+
+    if not raw_jobs:
+        logger.error("❌ فشل جمع الوظائف")
+        return False
+
+    # 2. معالجة الوظائف
+    processed_jobs = process_jobs(raw_jobs)
+
+    # 3. تخزين في قاعدة البيانات
+    logger.info("💾 تخزين الوظائف...")
+    store = JobStore()
+    store.cleanup_expired()
+
+    stored_count = 0
+    for job in processed_jobs:
+        if store.insert_job(job):
+            stored_count += 1
+
+    logger.info(f"✅ تم تخزين {stored_count}/{len(processed_jobs)} وظيفة")
+
+    # 4. استخراج أفضل الوظائف
+    top_jobs = store.get_top_jobs(limit=20)
+    stats = store.get_stats()
+
+    logger.info(f"🎯 تم اختيار أفضل {len(top_jobs)} وظيفة")
+
+    # 5. توليد التقارير
+    logger.info("📊 توليد التقارير...")
+    output_dir = Path(args.output)
+
+    # JSON
+    json_path = ReportGenerator.generate_json(
+        [dict(job) for job in top_jobs],
+        stats,
+        str(output_dir / "report.json")
+    )
+    logger.info(f"✅ تم إنشاء {json_path}")
+
+    # HTML
+    html_path = ReportGenerator.generate_html(
+        [dict(job) for job in top_jobs],
+        stats,
+        str(output_dir / "report.html")
+    )
+    logger.info(f"✅ تم إنشاء {html_path}")
+
+    logger.info("=" * 60)
+    logger.info("✅ تمت المعالجة بنجاح!")
+    logger.info("=" * 60)
+
+    return True
+
+if __name__ == "__main__":
+    success = main()
+    sys.exit(0 if success else 1)
